@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 下载目录落在应用 files 目录（~/Elysium），整棵授予系统安装器读取 -->
+<!-- 下载目录落在应用 files 目录（~/Elysium），整棵授予系统安装器读取；
+     crash-log.txt 在 getExternalFilesDir（Android/data/…/files），分享整份日志用 -->
 <paths>
     <files-path name="app_files" path="." />
+    <external-files-path name="app_ext_files" path="." />
 </paths>

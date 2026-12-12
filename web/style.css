@@ -436,6 +436,11 @@ input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
   position:relative;
 }
 .chip.flag::after{content:"?";margin-left:2px;font-size:8px}
+/* 拼接/试听实测徽标：与「失效」同色系但靠斜体+边框区分，警示而不判死 */
+.chip.bad{
+  border-color:rgba(255,105,105,.52);color:#e8695f;background:rgba(255,90,90,.09);
+  font-style:italic;
+}
 
 /* 来源徽章：靠边框色区分平台，正文色跟随主题 */
 .src{

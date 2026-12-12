@@ -3,7 +3,7 @@
 
 关注点：
   A 纯函数 parse_flac_streaminfo：位打包、ID3 前缀、截断、魔数垃圾、合理性硬墙
-  B _flac_hires：256B 探头直解 / ID3 标签过大补定向 Range
+  B _flac_hires：64KB 探头直解 / ID3 标签过大补定向 Range
   C probe_one 端到端：file:// 假直链 + fake urlopen，hires 进结果、缓存命中带 hires
   D store loudness_set：读写、NaN/inf 硬墙、非法键、钳制、条数上限裁剪
   E settings：loudness_target 数值钳制、loudness_mode 透传
@@ -266,8 +266,8 @@ def group_C():
            "valid+hires 48k/24", str({k: out.get(k) for k in ("valid", "fmt", "hires")}))
         ok(g, "Content-Range 算大小", out.get("size") == len(holder["body"]),
            str(len(holder["body"])), str(out.get("size")))
-        ok(g, "探头 Range 升到 256B", calls and calls[0] == "bytes=0-255",
-           "bytes=0-255", str(calls))
+        ok(g, "探头 Range 升到 256KB（拼接审计共用）", calls and calls[0] == "bytes=0-262143",
+           "bytes=0-262143", str(calls))
         # 缓存命中：同 key 再探不再发请求，hires 原样带回
         calls.clear()
         again = main.probe_one("kuwo", "f1", "flac", "999", duration=180)

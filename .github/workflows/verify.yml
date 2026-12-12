@@ -42,6 +42,8 @@ jobs:
         run: python verify_durability.py
       - name: verify_upstream_pool（上游站点池：故障转移 / 熔断 / 路由表热应用，全 stub 离线）
         run: python verify_upstream_pool.py
+      - name: verify_hardening（下载/缓存/流断流 + body 上限 + 并发聚合，本地 stub 离线）
+        run: python verify_hardening.py
 
   browser:
     name: 音频引擎套件（本地 Chrome，零上游）

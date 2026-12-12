@@ -403,6 +403,56 @@ def main():
         close_layer()
         d.execute_script("state.settings.karaoke_pitch = 0;")
 
+        # P10：分析完成后再选变调。P7 是进场前带 pitchSemi（decode 时自动带起），
+        # 这条走的是 karpReDecode 的 srcAB 重解码路径 —— 两条都得通。
+        # srcAB 是压缩原料缓存（~几 MB，远小于 92MB 的解码 buffer），在内存就
+        # 等于「同一首歌不回源拉第二遍」成立的证据：选调前后断言媒体 fetch=0。
+        u = start_karaoke(wid_pitch, "音准伴奏")
+        ok_ready = wait_js(d, "(KAR.open && KAR.phase === 'ready') ? 1 : null", timeout=30)
+        src = wait_js(d, "(KAR.worker === null && KAR.melody && KAR.srcAB"
+                         " && KAR.srcAB.byteLength > 1000) ? KAR.srcAB.byteLength : null",
+                      timeout=90)
+        check("P10a 解析完 srcAB 留了压缩原料（重解码免二次下载）",
+              bool(ok_ready) and bool(src) and src > 1000, "byteLength=%s" % src)
+        d.execute_script("""
+          window.__mediaFetch = 0;
+          const of = window.fetch;
+          window.fetch = function (...a) {
+            const u = String(a[0]);
+            if (u.indexOf('/api/media') >= 0 || u.indexOf('works/file') >= 0)
+              window.__mediaFetch += 1;
+            return of.apply(this, a);
+          };
+          const pk = document.getElementById('kPitch');
+          pk.value = '2';
+          pk.dispatchEvent(new Event('change'));
+        """)
+        pb = wait_js(d, "(KAR.pitchBuf && KAR.pitchBuf.semi === 2) ? 2 : null", timeout=120)
+        u10 = d.execute_script("""
+          const pb = KAR.pitchBuf;
+          if (!pb) return { have: false, fetches: window.__mediaFetch };
+          const rate = pb.buffer.sampleRate;
+          const seg = pb.buffer.getChannelData(0);
+          const frame = 4096;
+          const midis = [];
+          for (let t = 0.3; t < 1.5; t += 0.2) {
+            const off = Math.round(t * rate);
+            const p = karpACF(seg.subarray(off, off + frame), rate);
+            midis.push(p ? Math.round(69 + 12 * Math.log2(p.f0 / 440)) : null);
+          }
+          return { have: true, semi: pb.semi, dur: +pb.buffer.duration.toFixed(3),
+                   redecoded: KAR.decodedBuf === null, midis: midis,
+                   fetches: window.__mediaFetch };
+        """)
+        check("P10b 分析完再选调：srcAB 重解码 → WSOLA +2 正确且零回源下载",
+              u10.get("have") and u10["semi"] == 2 and u10["redecoded"]
+              and u10["fetches"] == 0
+              and all(m is not None and abs(m - 71) <= 1 for m in u10["midis"]),
+              str(u10))
+        check("P10c 变调产物时长不变（变调不变速）",
+              abs(u10.get("dur", 0) - 20.0) < 0.2, "dur=%s" % u10.get("dur"))
+        close_layer()
+
         # P9：Android 听唱模式（无麦克风）。手机 WebView 没有（或拿不到）麦克风，
         # 但伴奏 / 歌词 / 变调 / 消原唱都不该被挡在门外：入口放行 + 开唱兜底降级。
         # 单开一个 Android UA、不带假麦文件的 Chrome —— getUserMedia 必失败，

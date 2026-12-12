@@ -361,7 +361,14 @@ function qualityChip(it, idx, noSwap) {
   const br = p.kbps ? ' ' + p.kbps + 'k' : '';
   const flag = p.mismatch ? ' flag' : '';
   const tip = p.mismatch ? '上游标称无损，实测并非无损格式' : '';
-  return `<span class="chip ${cls}${flag}"${tip ? ` title="${esc(tip)}"` : ''}>${label}${br}</span>`;
+  /* 拼接/试听实测：酷我免费档 mp3 是「试听片段+广告」拼接流，实测出来就在
+     格子上亮牌，用户自己决定换源或忽略。 */
+  const bad = p.spliced
+    ? `<span class="chip bad" title="实测音频内混有拼接广告帧：听感为试听片段+广告">拼接</span>`
+    : p.truncated
+      ? `<span class="chip bad" title="实测时长${p.dur_real ? '约 ' + Math.round(p.dur_real) + 's' : ''}与标称不符，疑似试听片段">试听</span>`
+      : '';
+  return `${bad}<span class="chip ${cls}${flag}"${tip ? ` title="${esc(tip)}"` : ''}>${label}${br}</span>`;
 }
 
 let _probeSeq = 0;
@@ -386,11 +393,12 @@ function paintProbeCells(items) {
     /* 大小格子跟着实测一起回填（大小只有探测回来才知道） */
     const szCell = row.querySelector('.tr-size');
     if (szCell) szCell.textContent = p.size ? fmtSize(p.size) : (it && it.size ? fmtSize(it.size) : '');
-    /* FLAC 实测里白捡的真时长（STREAMINFO）：有就顺手回填时长列，
-       0:00 不用等这首歌真被播过才消失。 */
+    /* 实测白捡的真时长（FLAC STREAMINFO / m4a mvhd / 整文件帧扫）：有就顺手
+       回填时长列，0:00 不用等这首歌真被播过才消失。 */
     const durCell = row.querySelector('.tr-dur');
-    if (durCell && p.valid && p.hires && p.hires.duration) {
-      const d = Math.round(p.hires.duration);
+    const dr = (p.hires && p.hires.duration) || p.dur_real;
+    if (durCell && p.valid && dr) {
+      const d = Math.round(dr);
       if (DUR.get(k) !== d) { DUR.set(k, d); durCell.textContent = fmtTime(d); }
     }
     row.classList.toggle('dead', !p.valid && !p.unresolved);
@@ -526,6 +534,7 @@ function mediaSrc(item, q) {
   const p = new URLSearchParams({
     key: mediaKey(item, q), ext: q.format, platform: item.platform,
     sid: item.id, fmt: q.format, br: q.bitrate, name: item.name || '',
+    dur: knownDur(item) || 0,
   });
   if (item.time) p.set('time', item.time);
   if (item.sign) p.set('sign', item.sign);
@@ -2355,6 +2364,11 @@ function maybeCountOnLeave() {
 }
 
 async function startTrack(item, cands, i, position, opts = {}) {
+  // 代际检查放最前：state.playing 已被更新的点击换走时，这条旧链连同它的
+  // 「候选耗尽自动跳歌」都必须整体作废。没有它，连点两首歌会变成两条链互踩
+  // audio.src（AbortError → 误判网络 → 换档重试 → 再互踩），实测最终停在
+  // 用户没点过的歌上不出声，播放键和切音质都救不活。
+  if (state.playing !== item) return;
   const q = cands[i];
   if (!q) {
     setBuffering(false);
@@ -2369,12 +2383,14 @@ async function startTrack(item, cands, i, position, opts = {}) {
     return;
   }
   setBuffering(true);
+  const a = audio();
+  let mySrc = '';                   // 本链写进 a.src 的地址：回读对不上 = src 被别的链换走
   try {
-    const a = audio();
     engResume();                      // Web Audio 上下文要用户手势才能跑
     engGainReset();                   // 新曲从满增益开始，别继承上一轮未走完的淡出
     a.src = mediaSrc(item, q);        // 同步设 src，保住用户手势
-    a.dataset.media = a.src;
+    mySrc = a.src;
+    a.dataset.media = mySrc;
     engSetLoudness(item, null);       // 响度预增益跟曲走：实测过才预置，没测过 = 原样
     engVolume((Number(state.settings.volume ?? 80)) / 100);
     if (position > 0) {
@@ -2383,6 +2399,7 @@ async function startTrack(item, cands, i, position, opts = {}) {
       }, { once: true });
     }
     await a.play();
+    if (state.playing !== item || a.src !== mySrc) return;   // 等待期间被新点击顶掉
     state.currentQuality = q;
     if (!opts.keepCounted) lastCountedKey = '';
     paintSpec();
@@ -2394,6 +2411,9 @@ async function startTrack(item, cands, i, position, opts = {}) {
     }
     touchRecent(item);            // 开播即进「最近播放」，不必等听完
   } catch (e) {
+    // 被顶掉的链（新点击换歌 / 快速连切音质）在这里退场，绝不补救：
+    // 走重试会把 src 再写回去，跟接管者打架（实测 zombie 复现路径）。
+    if (state.playing !== item || (mySrc && a.src !== mySrc)) return;
     if (e && (e.name === 'NotAllowedError' || /not allowed|user gesture/i.test(e.message || ''))) {
       setBuffering(false);
       $('#playBtn').innerHTML = icon('play');
@@ -2402,7 +2422,9 @@ async function startTrack(item, cands, i, position, opts = {}) {
     }
     // 加载慢/连接被掐断 = 网络问题，不是这首歌的问题：
     // 同一首换一个音质再试，都不行就停在原地提示，绝不自动跳下一首。
-    const netIssue = /network|load|abort|interrupted|timeout|stall|failed to load/i
+    // （abort 不算网络问题：a.play() 的 AbortError 是 src 被新 load 顶掉的
+    // 标志，上面已经按「被顶掉」拦住了；真网络中断走的是 error 事件。）
+    const netIssue = /network|load|interrupted|timeout|stall|failed to load/i
       .test((e && e.message) || '') || (e && e.name === 'NotSupportedError');
     if (i + 1 < cands.length) {
       startTrack(item, cands, i + 1, position, { ...opts, networkIssue: netIssue });
@@ -2418,6 +2440,37 @@ async function startTrack(item, cands, i, position, opts = {}) {
     if (state.playList.length > 1) playNext(1);
   }
 }
+
+/* 断流看门狗：上游 CDN 的单条连接被掐断时，audio 元素既不报错也不结束，
+   只会一直等待数据 —— 对外表现就是「听到一半卡死」，进度停在半首歌上，
+   重连按钮也没有。这里每 1s 盯一次播放位置：播放中缓冲区空了（readyState<3）
+   且进度连续 15s 不动，就按当前进度重新走一遍 startTrack（服务端每次
+   /api/media 都会重新取一条新直链），最多重试 3 次，进度恢复后计数清零。 */
+let _stallPos = -1, _stallMs = 0, _stallTry = 0;
+setInterval(() => {
+  const a = audio();
+  if (!state.playing || a.paused || a.seeking || !a.src) {
+    _stallPos = a.currentTime || 0; _stallMs = 0; return;
+  }
+  if (a.readyState >= 3) {            // 缓冲区里还有货，不算卡
+    _stallPos = a.currentTime; _stallMs = 0; _stallTry = 0; return;
+  }
+  if (_stallPos < 0) { _stallPos = a.currentTime; return; }
+  if (Math.abs(a.currentTime - _stallPos) > 0.15) {
+    _stallPos = a.currentTime; _stallMs = 0; _stallTry = 0; return;
+  }
+  _stallMs += 1000;
+  if (_stallMs < 15000) return;
+  _stallMs = 0;
+  if (_stallTry >= 3) {
+    toast('网络反复中断，这首先停在这里 · 可点播放键重试', 'err');
+    return;
+  }
+  _stallTry += 1;
+  if (_stallTry === 1) toast('网络中断，正在重连…');
+  const pos = a.currentTime || 0;
+  startTrack(state.playing, playCandidates(state.playing), 0, pos, { keepCounted: true });
+}, 1000);
 
 const QUEUE_SRC = {
   search: '搜索结果', home: '首页', library: '收藏本',
@@ -3450,7 +3503,7 @@ function viewSearch() {
 /* 折叠口径，与后端 fold_items 保持一致：曲名主干 + 主艺人 + 时长接近。 */
 const FOLD_HINT = ['主题曲', '主题歌', '片头曲', '片尾曲', '插曲', '印象曲', '推广曲',
   '宣传曲', '原声', 'ost', 'live', '现场', '演唱会', '伴奏', 'instrumental',
-  '翻唱', 'cover', 'remix', 'demo', '版', 'feat', '原唱', '演奏'];
+  '翻唱', 'cover', 'remix', 'demo', '版', 'feat', '原唱', '原曲', '演奏'];
 
 function coreTitle(name) {
   const s = String(name == null ? '' : name).normalize('NFKC').trim()
@@ -3465,8 +3518,10 @@ function coreTitle(name) {
   return s;
 }
 
+/* 零宽字符（\u200b-\u200f\u2060\ufeff）与全角｜/ 制表 │ 一并洗掉：
+   上游脏数据会让两行打印一模一样却折不拢，与后端 _PUNCT_RE 同口径。 */
 const foldText = (s) => String(s == null ? '' : s).normalize('NFKC').toLowerCase()
-  .replace(/[\s\u3000·・,，、。.!！?？'"“”‘’()（）[\]【】《》〈〉<>~\-_/&+*#:：;；|]+/g, '');
+  .replace(/[\s\u3000\u200b-\u200f\u2060\ufeff·・\u2022\u2027,，、。.!！?？'"“”‘’()（）[\]【】《》〈〉<>~\-_/&+*#:：;；|\uff5c\u2502]+/g, '');
 
 const mainArtist = (s) => foldText(String(s == null ? '' : s)
   .split(/\s*(?:\/|&|、|,|，|;|；|\bfeat\b|\bft\b|\bwith\b)\s*/i)[0]);
@@ -6330,9 +6385,34 @@ function bindSettings() {
     }
     let txt = '';
     try { txt = String(b.crashLog() || ''); } catch (e) { txt = '读取失败：' + e; }
+    // 分享/清空按桥能力显形：桌面或旧 APK 没有这两个方法，整行退场不报错
+    const canShare = typeof b.shareCrashLog === 'function';
+    const canClear = typeof b.clearCrashLog === 'function';
     out.innerHTML = '<div class="diag-detail mono" style="white-space:pre-wrap;word-break:break-all">'
       + esc(txt.trim() || '暂无记录（本轮没有捕获到崩溃/桥异常）') + '</div>'
-      + '<div class="diag-detail dim">文件在 Android/data/com.elysium.player/files/，复制时请整份带上</div>';
+      + (canShare || canClear ? '<div class="field-acts" style="margin-top:6px">'
+        + (canShare ? '<button class="btn sm" id="crashShareBtn">分享整份日志</button>' : '')
+        + (canClear ? '<button class="btn sm ghost" id="crashClearBtn">清空日志</button>' : '')
+        + '</div>' : '')
+      + (canShare
+        ? '<div class="diag-detail dim">Android 11+ 文件管理器进不去 Android/data，整份文件用「分享」交出去（发给文件传输/网盘应用即可）</div>'
+        : '<div class="diag-detail dim">文件在 Android/data/com.elysium.player/files/，复制时请整份带上</div>');
+    const sh = $('#crashShareBtn');
+    if (sh) sh.onclick = () => {
+      try {
+        toast(b.shareCrashLog() ? '已交给系统分享面板' : '日志文件还不存在');
+      } catch (e) { toast('分享失败：' + e.message, 'err'); }
+    };
+    const cl = $('#crashClearBtn');
+    if (cl) cl.onclick = () => {
+      if (!confirm('清空崩溃/桥面包屑日志？（排查证据将不可恢复）')) return;
+      try {
+        b.clearCrashLog();
+        const mono = out.querySelector('.diag-detail');
+        if (mono) mono.textContent = '已清空';
+        toast('日志已清空');
+      } catch (e) { toast('清空失败：' + e.message, 'err'); }
+    };
   });
 
   /* ---- 窗口 ---- */
@@ -6531,6 +6611,10 @@ async function switchSource(idx) {
   }
 }
 
+let _searchGen = 0;                   // 搜索代际：换词/翻页/单曲链接互斥，旧响应一律作废。
+                                      // 没有它，「加载更多」在飞时换词回车，旧词的 page2
+                                      // 回来会把结果并进新词的列表（标题与内容错位）。
+
 async function doSearch(text, opts = {}) {
   const kw = String(text == null ? '' : text).trim();
   if (!kw) return;
@@ -6538,6 +6622,7 @@ async function doSearch(text, opts = {}) {
   const link = parseLink(kw);
   if (link) { openLink(link); return; }
 
+  const gen = ++_searchGen;           // 领新代际：作废在飞的旧搜索/翻页
   state.q = { keyword: kw, page: 1, total: 0, merged: false, empty: [] };
   state.items = [];
   state.loading = true;
@@ -6548,6 +6633,7 @@ async function doSearch(text, opts = {}) {
 
   try {
     const d = await rpc('search', { keyword: kw, page: 1, size: 20 });
+    if (gen !== _searchGen) { state.loading = false; return; }   // 期间又有了新动作：旧结果丢弃
     state.items = d.list || [];
     state.q.total = d.total || state.items.length;
     state.q.empty = d.empty || [];
@@ -6557,6 +6643,7 @@ async function doSearch(text, opts = {}) {
     render();
     if (!state.items.length) toast('两个来源都没搜到，换个关键词试试');
   } catch (e) {
+    if (gen !== _searchGen) { state.loading = false; return; }
     /* 失败留在页面里（in-place）：toast 会自己消失，用户回来只剩一个空搜索页 */
     state.loading = false;
     state.q.error = e.message || '网络请求失败';
@@ -6566,11 +6653,13 @@ async function doSearch(text, opts = {}) {
 
 async function loadMore() {
   if (state.loading) return;
+  const gen = ++_searchGen;           // 翻页也领新代际：作废在飞的旧请求
   state.loading = true;
   state.q.moreErr = '';               // 重试前清掉上一轮错误
   try {
     const page = ++state.q.page;
     const d = await rpc('search', { keyword: state.q.keyword, page, size: 20 });
+    if (gen !== _searchGen) { state.loading = false; return; }   // 换词了：旧词这页绝不并进新结果
     const add = d.list || [];
     // 跨页也可能撞上同一首（上一页从另一个源折进来的），展开后整体重折
     state.items = foldRows(expandFolded(state.items).concat(expandFolded(add)));
@@ -6578,6 +6667,7 @@ async function loadMore() {
     state.q.more = !!d.has_more;
     state.q.merged = state.items.some((it) => it.alts && it.alts.length);
   } catch (e) {
+    if (gen !== _searchGen) { state.loading = false; return; }   // 过期请求别动新词的页码/错误位
     /* 页底加载失败不走 toast：结果还挂在页面上，错误写在加载按钮旁边并给重试 */
     state.q.page -= 1;                // 页码回退，重试才是同一页
     state.q.moreErr = e.message || '网络请求失败';
@@ -6590,12 +6680,15 @@ async function openLink(link) {
   if (link.kind === 'album') { openAlbum(link.id, link.platform); return; }
   if (link.kind === 'playlist') { openPlaylist(link.id, link.platform); return; }
   // 单曲链接：搜出这首歌
+  const gen = ++_searchGen;           // 领新代际：作废在飞的搜索/翻页，别让它们覆盖这首歌
   try {
     const d = await rpc('song', { platform: link.platform, id: link.id });
+    if (gen !== _searchGen) return;   // 期间又有了新的搜索动作：这首单曲让位
     const list = d.list || [];
     if (!list.length) { toast('没解析到这首歌'); return; }
     state.q = { keyword: list[0].name, page: 1, total: list.length };
     state.items = list;
+    state.loading = false;            // 旧搜索的加载态一并了结
     if (state.route.name !== 'search') state.stack.push(state.route);
     state.route = { name: 'search' };
     render();
@@ -7801,6 +7894,8 @@ const KAR = {
   // --- P10 升降调（WSOLA 离线变调）---
   pitchSemi: 0,                                    // 目标半音数 −6..+6（0 = 原调）
   decodedBuf: null,                                // 原采样率解码缓存（变调原料）
+  srcAB: null,                                     // 压缩音频原料缓存（~10MB；变调重解码免二次下载）
+  abCtl: null,                                     // 解析 / 重解码 fetch 的中止器（换歌 / 关层用）
   pitchWorker: null, pitchBusy: false,
   pitchBuf: null,                                  // {buffer, semi} 变调产物
   bufSrc: null, bufT0: 0,                          // 变调播放路径（元素路径的替身）
@@ -7823,6 +7918,28 @@ function karNativeBridge() {
   return (b && typeof b.startKaraokeMonitor === 'function'
     && typeof b.karaokeMonitorStatus === 'function') ? b : null;
 }
+
+/* ---- JS 报错汇入 crash-log（beta2）：与 Java 桥面包屑、Python 服务端报错同
+   一份文件、同一套自动生命周期。单页加载限 30 条防错误风暴刷盘；桌面无桥
+   静默跳过。诊断层自身绝不抛 —— catch 里什么都不做。 ---- */
+(() => {
+  let n = 0;
+  const send = (kind, msg, src, line) => {
+    try {
+      const b = window.ElysiumAndroid;
+      if (b && typeof b.addCrashBreadcrumb === 'function' && n < 30) {
+        n += 1;
+        b.addCrashBreadcrumb(kind + ' ' + String(msg).slice(0, 300)
+          + (src ? ' @' + String(src).split('/').pop() + ':' + line : ''));
+      }
+    } catch (e) { /* ignore */ }
+  };
+  window.addEventListener('error', (e) => send('err', e.message, e.filename, e.lineno));
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason;
+    send('rej', (r && (r.message || String(r))) || 'unknown', '', '');
+  });
+})();
 
 function karNativeWanted() {
   const v = state.settings && state.settings.karaoke_native_mon;
@@ -8695,6 +8812,10 @@ function karBuild(stream) {
       KAR.ringBuf = new Float32Array(4096);
       KAR.ringN = 0;
       KAR.userHist = [];
+      /* 实时 ACF 的分析通路抽稀到 ~16k（karpDecimate）：基频只看 80~800Hz，
+         48k 全带宽跑 ACF 在主线程是几十 M MAC/s，抽稀后低一个量级 */
+      KAR.micDec = Math.max(1, Math.round(KAR.ctx.sampleRate / 16000));
+      KAR.micDecBuf = new Float32Array(Math.floor(4096 / KAR.micDec));
       micTap.onaudioprocess = (e) => {
         /* 关闭层时 ringBuf 先被清 null、ctx.close() 还没走完：音频线程可能再进一次回调，
            不挡就 Uncaught TypeError（verify_karaoke U11 偶发复现过） */
@@ -8713,7 +8834,9 @@ function karBuild(stream) {
           const rmsBig = Math.sqrt(s / Math.max(1, d.length));
           let um = null;
           if (rmsBig > 0.012) {
-            const p = karpACF(KAR.ringBuf, KAR.ctx.sampleRate);
+            const dn = karpDecimate(KAR.ringBuf, KAR.micDec, KAR.micDecBuf);
+            const p = karpACF(KAR.micDecBuf.subarray(0, dn),
+              Math.round(KAR.ctx.sampleRate / KAR.micDec));
             if (p) um = karpMidi(p.f0);
           }
           KAR.userHist.push(um);
@@ -9125,6 +9248,7 @@ function karClose() {
   karNativeStop(false);                  // 先停原生（回顾页已停一次也幂等）
   cancelAnimationFrame(KAR.raf);
   KAR.gen = (KAR.gen || 0) + 1;          // 让所有在途的歌词 / 解析回调过期
+  if (KAR.abCtl) { try { KAR.abCtl.abort(); } catch (e) { /* ignore */ } KAR.abCtl = null; }
   if (KAR.worker) { KAR.worker.terminate(); KAR.worker = null; }
   if (KAR.pitchWorker) { KAR.pitchWorker.terminate(); KAR.pitchWorker = null; }
   KAR.pitchBusy = false;
@@ -9148,6 +9272,7 @@ function karClose() {
     ringBuf: null, ringN: 0, userHist: [], pitchAcc: null, pitchRows: [],
     pitchHit: 0, pitchTotal: 0, pitchAvg: null, noMic: false, noMicReason: '',
     decodedBuf: null, pitchBuf: null, bufSrc: null, pitchCtx: null,
+    srcAB: null,
     prep: null, beginBusy: false, lyricPending: false, analyzeText: '',
     micRetry: false });
   karScaleCenter = null;
@@ -9203,6 +9328,19 @@ const KAR_CENTS_OK = 50;    // ±50 音分内算「准」（半音的四分之�
 const karpMidi = (f0) => Math.round(69 + 12 * Math.log2(f0 / 440));
 const karpNote = (midi) => KAR_NOTE_NAMES[((midi % 12) + 12) % 12] + (Math.floor(midi / 12) - 1);
 
+/** 实时分析通路抽稀：5 抽头三角窗（box-3 级联 = [1,2,3,2,1]/9）抗混叠 + 每 dec 取 1。
+    48k→16k 时 8k 处 −7dB、12k 处 −19dB、16k（Fs/3）为零点；f0 只看 80~800Hz，
+    残余高频混叠进 ACF 只是噪声，conf 门自己会拦。~9 add/输出样本，主线程无感。
+    返回写入 out 的样本数。 */
+function karpDecimate(x, dec, out) {
+  const n = Math.min(out.length, ((x.length - 4) / dec) | 0);
+  for (let o = 0; o < n; o += 1) {
+    const j = o * dec + 2;
+    out[o] = (x[j - 2] + 2 * x[j - 1] + 3 * x[j] + 2 * x[j + 1] + x[j + 2]) / 9;
+  }
+  return n;
+}
+
 /** 归一化自相关取 f0：返回 {f0, conf} 或 null。
    峰选择两定律（都拿真实信号验证过）：
    1. 只认「局部极大」里第一个 ≥0.85×全局峰的 —— 纯音 4096 窗的 ACF 峰宽达
@@ -9214,15 +9352,17 @@ function karpACF(frame, rate, e0) {
   const lagMin = Math.max(2, Math.floor(rate / KAR_F0_MAX));
   const lagMax = Math.min((n >> 1) | 0, Math.ceil(rate / KAR_F0_MIN));
   if (lagMax <= lagMin) return null;
+  /* 能量走前缀和：ea = P[n-lag]、eb = P[n]-P[lag]，内层只剩 s += a*b。
+     原 3 MAC/样本 × 541 lag × 12Hz 在主线程是 ~72M MAC/s，这里砍掉 2/3。 */
+  const P = new Float64Array(n + 1);
+  for (let i = 0; i < n; i += 1) P[i + 1] = P[i] + frame[i] * frame[i];
+  const en = P[n];
   const peaks = [];
   let gmax = 0;
   for (let lag = lagMin; lag <= lagMax; lag += 1) {
-    let s = 0, ea = 0, eb = 0;
-    for (let i = 0; i + lag < n; i += 1) {
-      const a = frame[i], b = frame[i + lag];
-      s += a * b; ea += a * a; eb += b * b;
-    }
-    const r = s / Math.sqrt(ea * eb || 1);
+    let s = 0;
+    for (let i = 0; i + lag < n; i += 1) s += frame[i] * frame[i + lag];
+    const r = s / Math.sqrt((en - P[lag]) * P[n - lag] || 1);
     peaks.push(r);
     if (r > gmax) gmax = r;
   }
@@ -9248,22 +9388,23 @@ function karpACF(frame, rate, e0) {
    项目无 CSP，WebView2 / Android WebView 都吃这套。 */
 const KAR_WORKER_SRC = `
 const NOTE = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-const CONF_MIN = 0.5, F0MIN = 80, F0MAX = 800;
-/* 与主线程 karpACF 同一套算法（Worker 里不能共享闭包，拷一份保持同源） */
+const CONF_MIN = 0.5, F0MIN = 80, F0MAX = 800, RMS_SKIP = 0.012;
+/* 与主线程 karpACF 同一套算法（Worker 里不能共享闭包，拷一份保持同源）。
+   能量归一化走前缀和（ea = P[n-lag]，eb = P[n]-P[lag]），内层只剩 s += a*b。 */
 function acf(frame, rate) {
   const n = frame.length;
   const lagMin = Math.max(2, Math.floor(rate / F0MAX));
   const lagMax = Math.min((n >> 1) | 0, Math.ceil(rate / F0MIN));
   if (lagMax <= lagMin) return null;
+  const P = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) P[i + 1] = P[i] + frame[i] * frame[i];
+  const en = P[n];
   const peaks = [];
   let gmax = 0;
   for (let lag = lagMin; lag <= lagMax; lag++) {
-    let s = 0, ea = 0, eb = 0;
-    for (let i = 0; i + lag < n; i++) {
-      const a = frame[i], b = frame[i + lag];
-      s += a * b; ea += a * a; eb += b * b;
-    }
-    const r = s / Math.sqrt(ea * eb || 1);
+    let s = 0;
+    for (let i = 0; i + lag < n; i++) s += frame[i] * frame[i + lag];
+    const r = s / Math.sqrt((en - P[lag]) * P[n - lag] || 1);
     peaks.push(r);
     if (r > gmax) gmax = r;
   }
@@ -9483,6 +9624,11 @@ onmessage = (e) => {
       const off = Math.round(t * RATE);
       if (off + 1024 > n) break;
       for (let i = 0; i < 1024; i++) frame[i] = mono[off + i];
+      /* RMS 门提前短路：歌词行窗 ±0.5s padding + 行间气口里静音帧占三成往上，
+         别为它们白跑 ACF（阈值与实时侧同款 0.012） */
+      let e = 0;
+      for (let i = 0; i < 1024; i++) e += frame[i] * frame[i];
+      if (Math.sqrt(e / 1024) < RMS_SKIP) continue;
       const p = acf(frame, RATE);
       if (p) {
         const m = midiOf(p.f0);
@@ -9539,6 +9685,8 @@ async function karpAnalyze(item, gen) {
   KAR.keyInfo = null;
   KAR.autoVocal = null;
   KAR.decodedBuf = null;
+  KAR.srcAB = null;
+  if (KAR.abCtl) { try { KAR.abCtl.abort(); } catch (e) { /* ignore */ } KAR.abCtl = null; }
   // 先等条目元数据补齐：歌单里落盘的条目没有 minfo，直接取流会拼不出 URL
   if (KAR.prep) {
     try { await KAR.prep; } catch (e) { /* ignore */ }
@@ -9552,13 +9700,18 @@ async function karpAnalyze(item, gen) {
   }
   const url = mediaSrc(item, cands[0]);
   try {
-    const ab = await fetch(url).then((r) => {
+    const ctl = new AbortController();
+    KAR.abCtl = ctl;
+    const ab = await fetch(url, { signal: ctl.signal }).then((r) => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.arrayBuffer();
     });
     // decode 用一次性 OfflineAudioContext：KAR.ctx 可能还没建（开唱前就要判定原伴）
     const oc = new OfflineAudioContext(1, 1, 48000);
-    const buf = await oc.decodeAudioData(ab);
+    // decodeAudioData 会 detach 入参：srcAB 留一份压缩原料（~10MB，远小于 92MB 的
+    // 解码 buffer），分析完才选变调时 karpReDecode 直接用，省第二次全曲下载
+    KAR.srcAB = ab;
+    const buf = await oc.decodeAudioData(ab.slice(0));
     if (KAR.gen !== gen || !KAR.open) return;  // 层已经换歌 / 关了：这批原料作废
     if (KAR.open && KAR.pitchSemi) {           // 选了变调：留着原采样率解码当 WSOLA 原料
       KAR.decodedBuf = buf;
@@ -9610,11 +9763,18 @@ async function karpAnalyze(item, gen) {
           : '这首没提取到可信人声旋律 · 音准参考不可用');
         w.terminate();
         KAR.worker = null;
+        // 解析跑着时选了调（选调 UI 的 worker 分支在等「decode 完自动带起」）——
+        // 其实 decode 早在 worker 启动前就结束了，没人会带起，这里补一次解码
+        if (KAR.pitchSemi && !KAR.decodedBuf && !KAR.pitchBuf && !KAR.pitchBusy) {
+          karpReDecode();
+        }
       }
     };
     w.postMessage({ type: 'analyze', l: L.buffer, r: R.buffer, rate: 8000, windows: wins },
       [L.buffer, R.buffer]);
   } catch (e) {
+    if (e && e.name === 'AbortError') return;    // 换歌 / 关层主动中止：静默
+    if (KAR.gen !== gen || !KAR.open) return;    // 层已不在：旧歌的失败别写进新层
     console.warn('[kar] 原唱解析失败：', e);
     karSetAnalyze('原唱数据没取到 · 先以纯伴奏练手');
   }
@@ -9639,20 +9799,30 @@ function karPitchTooLong() {
   return true;
 }
 
-/** 分析已完才选变调的兜底（P9 只在解码时带起，之后选调会死等）：补一次全速解码 */
+/** 分析已完才选变调的兜底：补一次解码。优先吃 karpAnalyze 留下的压缩原料
+   （KAR.srcAB，~10MB），没有才回源下载 —— 同一首歌不再拉第二遍。
+   srcAB 不随解码释放：ready 态里反复换调每次都要解码一遍。 */
 async function karpReDecode() {
   const item = KAR.item;
   try {
-    const ab = await fetch(mediaSrc(item, playCandidates(item)[0])).then((r) => {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.arrayBuffer();
-    });
+    let ab = KAR.srcAB;
+    if (!ab) {
+      const ctl = new AbortController();
+      KAR.abCtl = ctl;
+      ab = await fetch(mediaSrc(item, playCandidates(item)[0]), { signal: ctl.signal }).then((r) => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.arrayBuffer();
+      });
+      if (KAR.item !== item || !KAR.open) return;
+      KAR.srcAB = ab;
+    }
     const oc = new OfflineAudioContext(1, 1, 48000);
-    const buf = await oc.decodeAudioData(ab);
+    const buf = await oc.decodeAudioData(ab.slice(0));
     if (KAR.item !== item || !KAR.open) return;   // 层已换歌 / 关了
     KAR.decodedBuf = buf;
     if (KAR.pitchSemi && !karPitchTooLong()) karpPitch(KAR.pitchSemi);
   } catch (e) {
+    if (e && e.name === 'AbortError') return;     // 换歌 / 关层主动中止：静默
     const pr = $('#kPitchProg');
     if (pr) pr.textContent = '';
     toast('变调原料解码失败：' + (e.message || e), 'err');

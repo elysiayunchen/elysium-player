@@ -201,6 +201,44 @@ public class MainActivity extends Activity {
             return CrashLog.tail(12000);
         }
 
+        /** 自检面板「分享整份日志」：FileProvider 交系统分享面板。分区存储下
+            用户自己的文件管理器进不去 Android/data，整份文件只能由应用交出去。 */
+        @JavascriptInterface
+        public boolean shareCrashLog() {
+            try {
+                File f = CrashLog.file();
+                if (f == null || !f.isFile()) {
+                    return false;
+                }
+                Uri uri = FileProvider.getUriForFile(
+                        MainActivity.this, "com.elysium.player.provider", f);
+                Intent it = new Intent(Intent.ACTION_SEND);
+                it.setType("text/plain");
+                it.putExtra(Intent.EXTRA_STREAM, uri);
+                it.putExtra(Intent.EXTRA_SUBJECT, "Elysium crash-log");
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(it);
+                return true;
+            } catch (Exception e) {
+                CrashLog.log("shareCrashLog failed: " + e);
+                return false;
+            }
+        }
+
+        /** 自检面板「清空日志」：排查完的覆盖入口；正常生命周期（轮转 + 14 天
+            按龄过期）全自动，不依赖这一下。 */
+        @JavascriptInterface
+        public void clearCrashLog() {
+            CrashLog.clear();
+        }
+
+        /** 前端 JS 报错汇入同一份日志（页面侧自行限流，见 app.js）。 */
+        @JavascriptInterface
+        public void addCrashBreadcrumb(String line) {
+            CrashLog.log("js: " + (line == null ? "(null)" : line));
+        }
+
         /** 页面 → 原生：主题切换时同步系统栏图标明暗（浅色页配深色图标，
             否则 edge-to-edge 下白底白图标看不见）。深浅色以外的值一律按深色。 */
         @JavascriptInterface
@@ -258,7 +296,18 @@ public class MainActivity extends Activity {
         // 不能再让 PyException 直接杀进程（beta11 真机 22:34 闪退实测）。
         new Thread(() -> {
             try {
-                Object r = Python.getInstance().getModule("main").callAttr("serve_android");
+                // 把 crash-log.txt 所在目录交给 Python：服务端兜底 catch 的报错
+                // 走同一份日志（自检面板可读、同一套轮转/按龄过期生命周期）。
+                String logDir = "";
+                try {
+                    File ext = getExternalFilesDir(null);
+                    if (ext != null) {
+                        logDir = ext.getAbsolutePath();
+                    }
+                } catch (Exception ignored) {
+                }
+                Object r = Python.getInstance().getModule("main")
+                        .callAttr("serve_android", PORT, logDir);
                 if (r != null) {
                     // callAttr 回来的是 PyObject（包着 Python int），不能直接
                     // (Number) 强转——真机 beta12 首测 ClassCastException 实锤。

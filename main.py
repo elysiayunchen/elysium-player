@@ -29,6 +29,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import sys
 import threading
 import time
@@ -42,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "Elysium"
 APP_TITLE = "Elysium - 在线音乐"
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 _BASE_URL = ""            # main() 里落值；桌面歌词小窗据此建页
 _LYRIC_WIN = None         # 桌面歌词小窗句柄（pywebview window 或 None）
 LEGACY_NAME = "FlacMusic"
@@ -1083,6 +1084,23 @@ STORE = Store(DATA_FILE)
 sync_engine.bind(STORE, VERSION)
 
 
+def store_view(keys=None):
+    """锁内深拷贝 STORE.data（或指定键），给只读聚合用。
+
+    record_play / apply 会在别的线程同时往 plays 等容器里插键；直接遍历
+    活字典偶发 RuntimeError: dictionary changed size during iteration ——
+    统计页正好在歌曲听完那一刻刷新就会撞上。深拷贝量级只有几 MB，聚合
+    接口本来就不高频，用一点内存换确定性。
+    """
+    with STORE.lock:
+        src = STORE.data if keys is None else {k: STORE.data.get(k) for k in keys}
+        try:
+            return json.loads(json.dumps(src, ensure_ascii=False))
+        except (TypeError, ValueError):
+            good = _json_safe(src)
+            return good if isinstance(good, dict) else {}
+
+
 # --------------------------------------------------------------------------
 # 上游接口
 # --------------------------------------------------------------------------
@@ -1709,12 +1727,17 @@ def pool_tracker():
 # --------------------------------------------------------------------------
 # 副标题特征词：酷我的曲名常带「江南-《你很》电影片头曲」这种尾巴，
 # 网易云只有「江南」。不剥掉尾巴就折不拢，会变成两行。
+# 「原曲」兜的是「月半小夜曲-原曲：ハーフムーン·セレナーデ」这类注明原曲的翻唱行。
 _DESC_HINT = (
     "主题曲", "主题歌", "片头曲", "片尾曲", "插曲", "印象曲", "推广曲", "宣传曲",
     "原声", "ost", "live", "现场", "演唱会", "伴奏", "instrumental", "翻唱",
-    "cover", "remix", "demo", "版", "feat", "原唱", "演奏",
+    "cover", "remix", "demo", "版", "feat", "原唱", "原曲", "演奏",
 )
-_PUNCT_RE = re.compile(r"[\s\u3000·・,，、。.!！?？'\"“”‘’()（）\[\]【】《》〈〉<>~\-_/&+*#:：;；|]+")
+# 除可见标点外，还要洗掉零宽字符（\u200b-\u200f\u2060\ufeff：上游脏数据会让
+# 两行打印一模一样却折不拢）和竖线的近亲（全角｜/ 制表 │，ASCII | 早已在内）。
+_PUNCT_RE = re.compile(
+    r"[\s\u3000\u200b-\u200f\u2060\ufeff·・\u2022\u2027"
+    r",，、。.!！?？'\"“”‘’()（）\[\]【】《》〈〉<>~\-_/&+*#:：;；|\uff5c\u2502]+")
 
 
 def _core_title(name):
@@ -1801,6 +1824,17 @@ def _interleave(buckets):
     return merged
 
 
+def _as_total(v):
+    """上游 total 归一：int / 纯数字串都收，其余（None / 乱串）视为没给。"""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if isinstance(v, str) and v.isdigit():
+        return int(v)
+    return None
+
+
 def search_all(keyword, page=1, size=20, platforms=None):
     """多源聚合：并发向各平台各搜一遍，折叠重复项，不重复的互补。
 
@@ -1809,21 +1843,44 @@ def search_all(keyword, page=1, size=20, platforms=None):
     plats = [p for p in (platforms or PLATFORMS) if p in PLATFORMS]
     if not plats:
         plats = list(PLATFORMS)
+    # page/size 归一：负 size 会让 has_more 的 page*size_i<total 恒真（API
+    # 层无限翻页），page<0 会被上游当第 1 页返回重复内容。前端固定 20 传不
+    # 出这种值，但 Android 端 / 第三方直接打本机 API，必须在入口夹住。
+    try:
+        size_i = max(1, min(int(size or 20), 100))
+    except (TypeError, ValueError):
+        size_i = 20
+    try:
+        page_i = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page_i = 1
 
     def one(p):
         try:
-            d = search_any(p, keyword, page, size)
-            return [normalize_item(i, p) for i in ((d or {}).get("list") or [])]
+            d = search_any(p, keyword, page_i, size_i)
+            return ([normalize_item(i, p) for i in ((d or {}).get("list") or [])],
+                    _as_total((d or {}).get("total")))
         except Exception:  # noqa: BLE001
-            return []
+            return [], None
 
-    buckets = []
+    results = []
     with _cf.ThreadPoolExecutor(max_workers=len(plats)) as ex:
-        for lst in ex.map(one, plats):
-            buckets.append(list(lst))
+        for res in ex.map(one, plats):
+            results.append(res)
+    buckets = [list(lst) for lst, _t in results]
 
-    # 只要有一个源这一页还是满的，就说明后面还有
-    has_more = any(len(b) >= int(size or 20) for b in buckets)
+    # 该源还有没有下一页：上游报了 total 就按 total 算 —— 主站经常一页给不满
+    # size 条（实测 kuwo 搜「夜曲」一页 11 条但 total=3188），靠「满页才有更
+    # 多」会把翻页掐死在第 1~2 页；这页一条没给即视为翻尽；没报 total 才退
+    # 回满页启发式（gd 层不给 total）。
+    def _more(lst, total):
+        if not lst:
+            return False
+        if total:
+            return page_i * size_i < total
+        return len(lst) >= size_i
+
+    has_more = any(_more(lst, t) for lst, t in results)
     merged = fold_items(_interleave(buckets))
     return {"list": merged, "total": len(merged), "has_more": has_more,
             "sources": {p: sum(1 for i in merged if i.get("platform") == p) for p in plats},
@@ -1845,10 +1902,30 @@ def gd_geturl(sid, fmt, br):
     return None
 
 
+# 上游偶发把 JSON 再编一层：字段直达 UI 时是 6 个字符的字面转义串
+# （实测酷我「陈奕迅\u0026王菲」—— & 变成 \u0026 六个字符）。入库前统一
+# 反转义一次；解出来不可打印的控制字符不解，原样保留。
+_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _fix_uesc(s):
+    if not isinstance(s, str) or "\\u" not in s:
+        return s
+
+    def _dec(m):
+        c = chr(int(m.group(1), 16))
+        return c if c.isprintable() else m.group(0)
+
+    return _UESC_RE.sub(_dec, s)
+
+
 def normalize_item(item, platform):
     out = dict(item or {})
     out["platform"] = platform
     out["id"] = str(out.get("id", ""))
+    out["name"] = _fix_uesc(out.get("name"))
+    out["artist"] = _fix_uesc(out.get("artist"))
+    out["album_name"] = _fix_uesc(out.get("album_name"))
     out["duration"] = int(out.get("duration") or 0)
     out["cover"] = out.get("pic_url") or ""
     minfo = out.get("minfo") or []
@@ -2237,16 +2314,25 @@ def _billed_as(obj, name):
     return bool(k) and any(_artist_key(p) == k for p in parts if p.strip())
 
 
-def _play_counts_by_artist():
+def _play_counts_by_artist(plays=None):
     """每位歌手的真实收听次数（来自 plays 记录，不是加权分）。
 
     之前画像页显示的数字是「收藏×3 + 最近播放×2 + 反馈±4」这种加权分，
     跟用户理解的「听了几遍」对不上。这里按 song_key 归到记名歌手，
     数 plays 里每天的收听次数 —— 换音质不重复计，只在听完时计。
+    plays 传进来就复用调用方的快照；没传则锁内直接遍历（不深拷贝）：
+    风格权重 / 种子这些调用点一页内会调好几次，整份拷贝反成推荐页开销。
     """
-    plays = STORE.data.get("plays") or {}
     if not isinstance(plays, dict):
-        plays = {}
+        with STORE.lock:
+            live = STORE.data.get("plays")
+            if not isinstance(live, dict):
+                return {}, {}
+            return _count_artists(live)
+    return _count_artists(plays)
+
+
+def _count_artists(plays):
     cnt, cover = {}, {}
     for rec in plays.values():
         if not isinstance(rec, dict):
@@ -2277,7 +2363,7 @@ def taste_profile():
       score   —— 排序用的亲和度（收藏/最近播放/显式反馈加权）
     页面上给用户看的必须是 plays，score 只用来排顺序。
     """
-    data = STORE.data
+    data = store_view()
     favs = [x for x in (data.get("favorites") or []) if isinstance(x, dict)]
     recent = [x for x in (data.get("recent") or []) if isinstance(x, dict)]
     fb = data.get("feedback") if isinstance(data.get("feedback"), dict) else {}
@@ -2307,7 +2393,7 @@ def taste_profile():
         elif v.get("verdict") in ("like", "approve"):
             score[name] = score.get(name, 0) + 4
 
-    plays_by_artist, play_cover = _play_counts_by_artist()
+    plays_by_artist, play_cover = _play_counts_by_artist(data.get("plays"))
 
     # 出现在画像里的歌手 = 有收听记录 ∪ 有收藏 ∪ 有反馈
     names = set(plays_by_artist) | set(score)
@@ -2328,7 +2414,7 @@ def taste_profile():
 
     total_plays = sum(plays_by_artist.values())
     distinct_songs = 0
-    for v in (STORE.data.get("plays") or {}).values():
+    for v in (data.get("plays") or {}).values():
         if not isinstance(v, dict):
             continue
         days = v.get("days")
@@ -3257,14 +3343,28 @@ class MediaCache:
                         pass
         entries.sort()
         total = st["size"]
+        removed = []
         for _, size, p in entries:
             if total <= limit:
                 break
             try:
                 os.remove(p)
                 total -= size
+                removed.append(p)
             except OSError:
                 pass
+        if removed:
+            # 淘汰掉的长期文件要同步出索引，别留悬空条目（否则 evict_long/touch_long
+            # 会在幽灵条目上空转到 keep_days 老化为止）。
+            gone = {os.path.normcase(p) for p in removed}
+            with self.lock:
+                idx = self.load_index()
+                stale = [k for k, v in idx.items()
+                         if os.path.normcase(v.get("file") or "") in gone]
+                if stale:
+                    for k in stale:
+                        idx.pop(k, None)
+                    self.save_index(idx)
 
     def clear(self, tier="all"):
         if tier in ("all", "today"):
@@ -3284,8 +3384,12 @@ class MediaCache:
     # -- 落盘 -----------------------------------------------------------
     def warm(self, key, url, ext, tier="today", meta=None):
         key = self.safe_key(key)
-        if self.find(key, tier) or key in self.warming:
-            return False
+        # 查重与占位要原子：两个线程同时 warm 同一首会各写一份同名 .part，
+        # 交错写坏后又被 os.replace 当完整文件收进缓存。
+        with self.lock:
+            if self.find(key, tier) or key in self.warming:
+                return False
+            self.warming.add(key)
         # 已经在另一层存着：直接挪过去，不重复下载
         if tier == "long":
             src = self._scan(os.path.join(self.today_root, self.roll()), key)
@@ -3295,23 +3399,35 @@ class MediaCache:
                 try:
                     os.replace(src, dst)
                     self._remember_long(key, dst, meta)
+                    self.warming.discard(key)     # 占位已提前做过，别把人锁死
                     return True
                 except OSError:
                     pass
-        self.warming.add(key)
 
         def run():
             tmp = (self.path_long(key, ext) if tier == "long" else self.path_today(key, ext)) + ".part"
             final = tmp[:-5]
             try:
                 os.makedirs(os.path.dirname(tmp), exist_ok=True)
-                req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": UPSTREAM})
-                with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+                got, total = 0, 0
+                # 与播放流/下载同一条取字节策略：直连优先，失败退回系统代理
+                resp, _via = _open_media(url, {"User-Agent": UA, "Referer": UPSTREAM},
+                                         timeout=60)
+                with resp as r, open(tmp, "wb") as f:
+                    total = int(r.headers.get("Content-Length") or 0)
                     while True:
                         chunk = r.read(65536)
                         if not chunk:
                             break
                         f.write(chunk)
+                        got += len(chunk)
+                # 缓存放的是「下次直接播」的唯一来源：上游断流时把半截文件
+                # 落成正式缓存，这首歌以后每次都只听一半，还查不出原因。
+                # 声明了总长却没给够 / 小到不可能是音频 → 丢弃，不落缓存。
+                if total and got < total:
+                    raise OSError("上游提前断流（%d/%d 字节）" % (got, total))
+                if got <= 1024:
+                    raise OSError("取流过短（%d 字节）" % got)
                 os.replace(tmp, final)
                 if tier == "long":
                     self._remember_long(key, final, meta)
@@ -3386,6 +3502,40 @@ def _resolve_play_url(platform, sid, fmt, br, sign_time=None, sign=None, name=No
     if alt:
         return alt
     raise RuntimeError("解析直链失败")
+
+
+# 播放/下载换档梯子：主站同一条歌不同档给的是不同文件（脏 mp3 / 干净 aac /
+# 真 flac / 6 秒广告 mp3 都见过），审计到脏流就顺着梯子找干净档。
+_MEDIA_LADDER = (("mp3", "128"), ("mp3", "320"), ("flac", "2000"))
+
+
+def resolve_clean_url(platform, sid, fmt, br, sign_time=None, sign=None,
+                      name=None, duration=0):
+    """resolve_play_url + 播放前拼接审计：脏流按 _MEDIA_LADDER 换档重解析。
+
+    返回 (url, 审计结果)：审计结果带 container（换档后实际容器可能从 mp3
+    变成 aac/flac，Content-Type 要跟着走）。审计只拉头 256KB（audit_cached
+    缓存 300s），不拖慢起播；换档走 resolve_play_url 自带的 180s 直链缓存。
+    全脏时保留原档照常给——能响总比卡死强，搜索页徽标（probe 的
+    spliced/truncated）另有提示。
+    """
+    def audited(f, b):
+        u = resolve_play_url(platform, sid, f, b, sign_time, sign, name)
+        return u, audit_cached((platform, str(sid), f, b), u, duration)
+
+    url, res = audited(fmt, br)
+    if not audit_bad(res):
+        return url, res
+    for f2, b2 in _MEDIA_LADDER:
+        if (f2, b2) == (str(fmt or "").lower(), str(br or "")):
+            continue
+        try:
+            url2, res2 = audited(f2, b2)
+        except Exception:  # noqa: BLE001
+            continue
+        if not audit_bad(res2):
+            return url2, res2
+    return url, res
 
 
 # --------------------------------------------------------------------------
@@ -3485,6 +3635,284 @@ def _flac_hires(url, head):
     return parse_flac_streaminfo(extra)
 
 
+# --------------------------------------------------------------------------
+# 拼接/试听实测：酷我免费档 mp3 直链是服务端拼好的「试听片段 + 语音广告」流
+# （2026-11-19 实测：正片与 16/24/32kHz 语音广告帧交织；MP3 单文件采样率恒定，
+# 混了就是拼接）。文件大小被灌水垫到与标称时长自洽，大小/码率全对得上，
+# 只有逐帧扫内容才看得出来。窗口 256KB 是按最高实测码率 448kbps 算的：
+# 头一段真歌最长见过 4.0s（M800 320k 档），64KB 只有 1.17s 会整段漏过。
+# --------------------------------------------------------------------------
+_AUDIT_WINDOW = 262144
+# 码率表按「版本 + 层」分开：Layer I / II / III 三张表互不相同，拿 Layer II 的
+# 表去解 Layer III（最常见的 mp3）会把 320k 读成 448k，帧长算错一截就整段失步，
+# 扫出来的「混采样率」全是解析残渣（实测 320k 干净文件被判成拼接）。
+_MP3_BR = {
+    # MPEG1
+    (3, 3): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0],   # Layer I
+    (3, 2): [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0],       # Layer II
+    (3, 1): [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],        # Layer III
+    # MPEG2 / MPEG2.5
+    (2, 3): [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0],
+    (2, 2): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+    (2, 1): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+}
+_MP3_SR = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
+_ADTS_SR = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+            16000, 12000, 11025, 8000, 7350]
+
+
+def _id3_skip(buf):
+    """跳过 ID3v2 标签：标签里的封面 JPEG 充满 0xFF 同步字，从 0 起扫会啃出
+    一堆假帧（假码率/假采样率），后面真帧也对不上长度。"""
+    if buf[:3] == b"ID3" and len(buf) >= 10:
+        size = ((buf[6] & 0x7F) << 21) | ((buf[7] & 0x7F) << 14) \
+               | ((buf[8] & 0x7F) << 7) | (buf[9] & 0x7F)
+        start = 10 + size + (10 if (buf[5] & 0x10) else 0)   # v2.4 可能带 footer
+        if start <= len(buf):
+            return start
+    return 0
+
+
+def _frame_scan(buf, mpeg):
+    """逐帧扫音频头部（mpeg=True 走 MP3 帧头，False 走 7B ADTS AAC 头）。
+
+    返回 (帧数, 采样率集合, 头内音频秒数, 帧码率列表)。同步字靠猜的帧
+    （误码/垃圾垫料）一律跳过，只有帧长能自洽走通才算数。
+    采样率集合只收「连续 ≥2 帧」的采样率：一根假帧就能解出个 16kHz，
+    零星残渣不该把整条干净流判成拼接。时长按每帧 spf/sr 累加，混采样率
+    时也准（以前按单一采样率折算，混流必然偏）。
+    """
+    n = len(buf)
+    i = _id3_skip(buf) if mpeg else 0
+    frames, brs, rates = 0, [], []
+    seconds = 0.0
+    while i + 8 <= n and frames < 4096:
+        if mpeg:
+            if buf[i] != 0xFF or (buf[i + 1] & 0xE0) != 0xE0:
+                i += 1
+                continue
+            ver, layer = (buf[i + 1] >> 3) & 3, (buf[i + 1] >> 1) & 3
+            br_idx, sr_idx = (buf[i + 2] >> 4) & 0xF, (buf[i + 2] >> 2) & 3
+            pad = (buf[i + 2] >> 1) & 1
+            if ver == 1 or layer == 0 or br_idx in (0, 0xF) or sr_idx == 3:
+                i += 1
+                continue
+            table = _MP3_BR.get((ver, layer)) or _MP3_BR.get((2, layer))   # 2.5 与 2 同表
+            if not table:
+                i += 1
+                continue
+            br = table[br_idx]
+            sr = _MP3_SR[ver][sr_idx]
+            if layer == 3:                       # Layer I
+                fsz = (12 * br * 1000 // sr + pad) * 4
+                spf = 384
+            elif ver == 3:                       # MPEG1 Layer II / III
+                fsz = 144 * br * 1000 // sr + pad
+                spf = 1152
+            else:                                # MPEG2/2.5
+                if layer == 2:                   # Layer II
+                    fsz = 144 * br * 1000 // sr + pad
+                    spf = 1152
+                else:                            # Layer III
+                    fsz = 72 * br * 1000 // sr + pad
+                    spf = 576
+        else:
+            if buf[i:i + 2] != b"\xff\xf1" and buf[i:i + 2] != b"\xff\xf9":
+                i += 1
+                continue
+            sr_idx = (buf[i + 2] >> 2) & 0x0F
+            if sr_idx >= 12:
+                i += 1
+                continue
+            sr = _ADTS_SR[sr_idx]
+            fsz = (((buf[i + 3] & 0x03) << 11) | (buf[i + 4] << 3)
+                   | (buf[i + 5] >> 5)) - 7
+            spf = 1024
+        if fsz < (24 if mpeg else 8) or i + fsz > n:   # 帧长下限防呆
+            i += 1
+            continue
+        frames += 1
+        rates.append(sr)
+        seconds += spf / float(sr)
+        if mpeg:
+            brs.append(br)
+        i += fsz
+
+    # 采样率集合：只认连续 ≥2 帧的段
+    srs = set()
+    run_sr, run_n = None, 0
+    for sr2 in rates + [None]:
+        if sr2 == run_sr:
+            run_n += 1
+        else:
+            if run_sr is not None and run_n >= 2:
+                srs.add(run_sr)
+            run_sr, run_n = sr2, 1
+    dur = round(seconds, 2)
+    return frames, srs, dur, brs
+
+
+def m4a_mvhd_duration(buf):
+    """mvhd box 实测总时长。moov 搬到文件尾时头部窗口找不到 → None。"""
+    off = buf.find(b"mvhd")
+    if off < 0:
+        return None
+    try:
+        if buf[off + 4] == 1:
+            ts, dur = struct.unpack(">IQ", buf[off + 24:off + 36])
+        else:
+            ts, dur = struct.unpack(">II", buf[off + 16:off + 24])
+        return round(dur / ts, 2) if ts else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def head_audit_buf(head, size, want_dur, nbytes_head=_AUDIT_WINDOW):
+    """对已取回的头部字节做拼接/截断判定（head_audit 的纯分析半边）。
+
+    head 是 Range 拉回的头 nbytes_head 字节；size 是 Content-Range 给的
+    文件总大小（未知传 0）。判据全部实测口径（只认字节）：
+    - mp3/aac 头内出现 ≥2 个采样率 → spliced（拼接铁证，正常编码不可能混）
+    - 总大小按最低合法码率 16kbps 折算的时长上限 < 标称六成 → truncated
+      （6 秒的 75KB 广告 mp3 这种灌水都懒得垫的，在这拦住）
+    - 整文件进窗（大小 ≤ 窗口）逐帧算真时长，或 m4a mvhd / flac STREAMINFO
+      实测总时长，与标称差四成以上 → truncated
+    """
+    out = {"spliced": False, "truncated": False, "dur_real": None, "note": ""}
+    try:
+        want = float(want_dur or 0)
+    except (TypeError, ValueError):
+        want = 0.0
+    if not head:
+        out["note"] = "探测失败: 空响应"
+        return out
+
+    # 灌水都懒得垫的短条目：16kbps 最低码率折算的时长上限都够不到标称六成
+    if want >= 60 and size and size * 8 / 16000 < want * 0.6:
+        out["truncated"] = True
+        out["note"] = "大小(%dB)按最低码率折算都不够标称 %ds" % (size, int(want))
+
+    fmt2, _ = sniff_container(head)
+    out["container"] = fmt2                    # 换档后实际容器的扩展名给 _serve_media 用
+    whole = bool(size and len(head) >= size)   # 总大小已知且整文件都进了窗口
+    if fmt2 == "mp3" and head[:3] == b"ID3":
+        # ID3 前缀按 _MAGIC 口径判成 mp3，但可能是贴了标签的 FLAC：
+        # STREAMINFO 能解出来就按 FLAC 审（时长比对照做），解不出仍走 mp3 帧
+        if parse_flac_streaminfo(head):
+            fmt2 = "flac"
+            out["container"] = "flac"
+    if fmt2 == "mp3":
+        frames, srs, hdur, brs = _frame_scan(head, mpeg=True)
+        if len(srs) > 1:
+            out["spliced"] = True
+            out["note"] = "头内混入异采样率帧 %s" % sorted(srs)
+        if whole and frames >= 8 and want >= 60 and hdur < want * 0.6:
+            out["truncated"] = True
+            out["dur_real"] = hdur
+            out["note"] = "整文件实测约 %.0fs，标称 %ds" % (hdur, int(want))
+        elif whole and frames >= 8:
+            out["dur_real"] = hdur
+        elif frames >= 8 and want >= 60 and not out["spliced"] and brs \
+                and (len(head) >= nbytes_head * 0.9 or size <= len(head) * 4):
+            # 头窗码率一致性（M800 类垫料流：头窗全是恒定 448k 真歌，垫料在
+            # 后面，采样率判据看不见）：CBR 头窗主码率占比 >95% 时，文件
+            # 大小/标称时长折算的平均码率必须与它一致，偏差两成就是垫料。
+            # 前置：头窗必须读满窗口（或文件本身就在窗口量级），Range 只回了
+            # 一小截时头窗不代表文件，码率比对不可信。
+            main_br, main_n = collections.Counter(brs).most_common(1)[0]
+            if main_n >= len(brs) * 0.95:
+                avg = size * 8 / float(want) if size else 0
+                if avg and (avg < main_br * 1000 * 0.8 or avg > main_br * 1000 * 1.25):
+                    out["truncated"] = True
+                    out["note"] = ("头窗恒定 %dkbps 但平均码率 %.0fkbps，"
+                                   "垫料在头窗之外" % (main_br, avg / 1000))
+    elif fmt2 == "aac":
+        _f, srs, _d, _b = _frame_scan(head, mpeg=False)
+        if len(srs) > 1:
+            out["spliced"] = True
+            out["note"] = "ADTS 头内混入异采样率帧 %s" % sorted(srs)
+    elif fmt2 == "m4a":
+        d = m4a_mvhd_duration(head)
+        if d:
+            out["dur_real"] = d
+            if want >= 60 and d < want * 0.6:
+                out["truncated"] = True
+                out["note"] = "mvhd 实测 %.0fs，标称 %ds" % (d, int(want))
+    elif fmt2 == "flac":
+        info = parse_flac_streaminfo(head)
+        if info and info.get("duration"):
+            out["dur_real"] = info["duration"]
+            if want >= 60 and info["duration"] < want * 0.6:
+                out["truncated"] = True
+                out["note"] = "STREAMINFO 实测 %.0fs，标称 %ds" % (
+                    info["duration"], int(want))
+    return out
+
+
+def head_fetch(url, nbytes=_AUDIT_WINDOW):
+    """Range 拉头 nbytes。返回 (head, size)，网络失败返回 (b"", 0)。"""
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA, "Range": "bytes=0-%d" % (nbytes - 1),
+            "Referer": UPSTREAM, "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            head = r.read(nbytes)
+            cr = r.headers.get("Content-Range") or ""
+            size = 0
+            if "/" in cr:                       # 206：总数在 Content-Range 尾巴上
+                try:
+                    size = int(cr.rsplit("/", 1)[1])
+                except Exception:  # noqa: BLE001
+                    size = 0
+            elif getattr(r, "status", 200) == 200:
+                # 服务器不认 Range 只回 200 全量：Content-Length 就是总大小
+                try:
+                    size = int(r.headers.get("Content-Length") or 0)
+                except Exception:  # noqa: BLE001
+                    size = 0
+            return head, size
+    except Exception:  # noqa: BLE001
+        return b"", 0
+
+
+def head_audit(url, want_dur, nbytes=_AUDIT_WINDOW):
+    """Range 拉头 256KB 实测：是不是拼接广告流、是不是只有试听片段。
+
+    网络抖动时不判定（note=探测失败），绝不把能播的歌误杀。
+    """
+    head, size = head_fetch(url, nbytes)
+    res = head_audit_buf(head, size, want_dur, nbytes_head=nbytes)
+    if not head:
+        res["note"] = "探测失败: 不可达"
+    return res
+
+
+# 拼接审计缓存：同一条直链 3 分钟内不重扫（起播 / 预载 / 换档会连着问）
+_AUDIT_CACHE = {}
+_AUDIT_LOCK = threading.Lock()
+
+
+def audit_cached(key, url, want_dur):
+    """key=(platform, sid, fmt, br)。审计失败（网络抖动）不落缓存，下次再试。"""
+    now = time.time()
+    with _AUDIT_LOCK:
+        hit = _AUDIT_CACHE.get(key)
+        if hit and now - hit[0] < 300:
+            return hit[1]
+    res = head_audit(url, want_dur)
+    if not res["note"].startswith("探测失败"):
+        with _AUDIT_LOCK:
+            _AUDIT_CACHE[key] = (now, res)
+            if len(_AUDIT_CACHE) > 800:
+                for k in sorted(_AUDIT_CACHE, key=lambda k: _AUDIT_CACHE[k][0])[:200]:
+                    _AUDIT_CACHE.pop(k, None)
+    return res
+
+
+def audit_bad(res):
+    return bool(res.get("spliced") or res.get("truncated"))
+
+
 _PROBE_CACHE = {}
 _PROBE_LOCK = threading.Lock()
 # 探测专用常驻池：每批新建/销毁 8 个线程纯属浪费，线程留着还能白捡 HTTP keep-alive
@@ -3492,10 +3920,14 @@ _PROBE_POOL = _cf.ThreadPoolExecutor(max_workers=8, thread_name_prefix="probe")
 
 
 def probe_one(platform, sid, fmt, br, sign_time=None, sign=None, duration=0, name=None):
-    """探一首歌：拉 256B 头判真格式 + 读 Content-Range 拿大小算真实码率。
+    """探一首歌：拉 256KB 头判真格式 + 实测拼接/试听 + 读 Content-Range 拿大小。
 
-    返回 valid/fmt/label/size/kbps/container（FLAC 另带 hires 元信息），
-    全程只消耗几百字节。
+    返回 valid/fmt/label/size/kbps/container（FLAC 另带 hires 元信息），以及
+    spliced/truncated/dur_real（拼接广告检测，见 head_audit：酷我免费档 mp3
+    直链是「试听片段+语音广告」服务端拼接流，大小被灌水垫到自洽，只有扫
+    内容才看得出来）。探测窗口从 256B 升到 256KB 是拼接判定的必要开销
+    （正片与广告帧交织，64KB 在 448kbps 下只够 1.17s 会漏），一次 Range
+    请求，缓存 300s。
     """
     key = ("%s|%s|%s|%s" % (platform, sid, fmt, br))
     now = time.time()
@@ -3505,7 +3937,7 @@ def probe_one(platform, sid, fmt, br, sign_time=None, sign=None, duration=0, nam
             return hit[1]
     out = {"valid": False, "fmt": "", "label": "", "size": 0, "kbps": 0,
            "container": "", "declared": str(fmt or "").lower(), "reason": "",
-           "hires": None}
+           "hires": None, "spliced": False, "truncated": False, "dur_real": None}
     try:
         url = resolve_play_url(platform, sid, fmt, br, sign_time, sign, name)
     except Exception as e:  # noqa: BLE001
@@ -3514,44 +3946,40 @@ def probe_one(platform, sid, fmt, br, sign_time=None, sign=None, duration=0, nam
             _PROBE_CACHE[key] = (now, out)
         return out
     try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": UA, "Range": "bytes=0-255", "Referer": UPSTREAM,
-            "Accept": "*/*"})
-        with urllib.request.urlopen(req, timeout=12) as r:
-            head = r.read(256)
-            cr = r.headers.get("Content-Range") or ""
-            size = 0
-            if "/" in cr:
+        head, size = head_fetch(url)           # 一次取头：探测与拼接审计共用（256KB）
+        au = head_audit_buf(head, size, duration)
+        out["spliced"] = bool(au.get("spliced"))
+        out["truncated"] = bool(au.get("truncated"))
+        if au.get("dur_real"):
+            out["dur_real"] = au["dur_real"]
+        if head:
+            out["valid"] = True
+            out["size"] = size
+            fmt2, label = sniff_container(head)
+            out["fmt"], out["label"] = fmt2, label
+            out["container"] = fmt2
+            # 码率口径：实测时长优先（假流标称时长是编的，按它算是骗码率），
+            # 没有实测时长再按标称时长算
+            dur_base = out["dur_real"] or duration
+            if size and dur_base:
                 try:
-                    size = int(cr.rsplit("/", 1)[1])
+                    out["kbps"] = int(round(size * 8 / float(dur_base) / 1000))
                 except Exception:
-                    size = 0
-            if not size:
-                try:
-                    size = int(r.headers.get("Content-Length") or 0)
-                except Exception:
-                    size = 0
-            if r.status in (200, 206) and head:
-                out["valid"] = True
-                out["size"] = size
-                fmt2, label = sniff_container(head)
-                out["fmt"], out["label"] = fmt2, label
-                out["container"] = fmt2
-                if size and duration:
+                    out["kbps"] = 0
+            out["mismatch"] = (out["declared"] == "flac" and fmt2 not in ("flac", ""))
+            if fmt2 == "flac":
+                out["hires"] = _flac_hires(url, head)
+                # STREAMINFO 白捡的真时长：上游没给 duration 时顺手把码率算出来
+                # （大小和时长都是实测值，符合「只认实测」口径）
+                if out["hires"] and out["hires"].get("duration") and size and not out["kbps"]:
                     try:
-                        out["kbps"] = int(round(size * 8 / float(duration) / 1000))
+                        out["kbps"] = int(round(size * 8 / float(out["hires"]["duration"]) / 1000))
                     except Exception:
-                        out["kbps"] = 0
-                out["mismatch"] = (out["declared"] == "flac" and fmt2 not in ("flac", ""))
-                if fmt2 == "flac":
-                    out["hires"] = _flac_hires(url, head)
-                    # STREAMINFO 白捡的真时长：上游没给 duration 时顺手把码率算出来
-                    # （大小和时长都是实测值，符合「只认实测」口径）
-                    if out["hires"] and out["hires"].get("duration") and size and not out["kbps"]:
-                        try:
-                            out["kbps"] = int(round(size * 8 / float(out["hires"]["duration"]) / 1000))
-                        except Exception:
-                            pass
+                        pass
+        else:
+            out["reason"] = au["note"] if au["note"] else "不可达"
+    except Exception as e:  # noqa: BLE001
+        out["reason"] = "不可达: %s" % e
     except Exception as e:  # noqa: BLE001
         out["reason"] = "不可达: %s" % e
     with _PROBE_LOCK:
@@ -4017,7 +4445,7 @@ def stats_summary():
     plays 明细只留 7 天（缓存判定用的），历史统计走 daily 日汇总；
     老数据没有 daily 时，累计口径回落到 7 天窗口的实测值 —— 宁可少报，不虚报。
     """
-    data = STORE.data
+    data = store_view()
     plays = data.get("plays") if isinstance(data.get("plays"), dict) else {}
     daily = _clean_daily(data.get("daily") or {})
     hours = data.get("hours") if isinstance(data.get("hours"), dict) else {}
@@ -4047,7 +4475,7 @@ def stats_summary():
                           "name": meta.get("name"), "artist": meta.get("artist"),
                           "cover": meta.get("cover") or "", "plays": n})
 
-    artist_cnt, artist_cover = _play_counts_by_artist()
+    artist_cnt, artist_cover = _play_counts_by_artist(plays)
     top_artists = [{"name": n, "plays": c, "cover": artist_cover.get(n) or ""}
                    for n, c in sorted(artist_cnt.items(), key=lambda kv: -kv[1])[:10]]
 
@@ -4389,6 +4817,19 @@ class DownloadManager:
                         continue
             url = (data or {}).get("url")
             if url:
+                # 下载侧同样过拼接审计：存一份带广告的假文件不如换下一档，
+                # 全脏就报错说清楚，绝不落盘一份「试听片段+广告」。
+                try:
+                    res = audit_cached(
+                        (item.get("platform", "kuwo"), str(item.get("id")),
+                         q["format"], str(q["bitrate"])),
+                        url, item.get("duration"))
+                except Exception:  # noqa: BLE001
+                    res = {}
+                if audit_bad(res):
+                    last_err = RuntimeError("实测为拼接/试听流(%s)"
+                                            % (res.get("note") or "混入广告帧"))
+                    continue
                 return url, q, sniff_ext(url, q["format"])
         raise RuntimeError(f"所有音质都解析失败：{last_err}")
 
@@ -4431,11 +4872,16 @@ class DownloadManager:
             task.update(path=path, filename=os.path.basename(path), format=ext,
                         bitrate=str(q.get("bitrate")), quality_label=q["format"])
 
-        tmp = path + ".part"
+        # .part 带任务 id：即便出现同名任务（不同档撞同一个最终名），两个
+        # worker 也各写各的临时文件，不会交错损坏。
+        tmp = "%s.%s.part" % (path, task["id"])
         got, total = 0, 0
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": UPSTREAM})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            # 和播放流同一条取字节策略：直连优先、失败退回系统代理。
+            # 下载是更长的连接，穿 Clash 时节点切换会直接 RST（2026-11-20 现场）。
+            resp, _via = _open_media(url, {"User-Agent": UA, "Referer": UPSTREAM},
+                                     timeout=60)
+            with resp as r:
                 total = int(r.headers.get("Content-Length") or 0)
                 with self.lock:
                     task["total"] = total
@@ -4453,6 +4899,24 @@ class DownloadManager:
                             now = time.time()
                             task["_samples"].append((now, got))
                             task["_samples"] = [s for s in task["_samples"] if now - s[0] <= 3]
+            # 上游声明了总长却没给够：读空即 break 的老写法会把半截文件
+            # os.replace 成「完整的歌」（上游断流是常态，2026-11-20 实测）。
+            # 宁可留一条可重试的失败任务，也不往曲库塞残文件。
+            if total and got < total:
+                raise RuntimeError("上游提前断流（%d/%d 字节），已丢弃半成品" % (got, total))
+            # 落盘前重走一次查重：并发同名任务（同歌不同档等）各自算好的
+            # path 都是在对方落盘之前检查的，谁后完成谁悄悄顶掉谁。按策略
+            # 再判一次 —— rename 给后到者「 (2)」，skip 标跳过，overwrite 才覆盖。
+            final = target_path(folder, base, ext, policy)
+            if final is None:
+                self._cleanup(tmp)
+                with self.lock:
+                    task.update(state="skipped", error="同名文件已存在（设置为跳过）", speed=0)
+                return
+            if final != path:
+                path = final
+                with self.lock:
+                    task.update(path=path, filename=os.path.basename(path))
             os.replace(tmp, path)
 
             lyric = None
@@ -4514,21 +4978,31 @@ class DownloadManager:
             return None
         if dir_ is not None and not isinstance(dir_, str):
             dir_ = None
+        # 同一首同档去重：双击下载 / 菜单重复提交会让两个 worker 并发写
+        # 同一个 .part 文件（target_path 的查重都发生在对方落盘之前，
+        # rename 策略拦不住），产物必坏。已在队（queued/running）的直接
+        # 回现有任务 id，不再入队。
+        key = (item.get("platform"), str(item.get("id")), str(want or ""))
         self._ensure_workers()
-        tid = uuid.uuid4().hex[:12]
-        task = {
-            "id": tid, "item": item,
-            "name": item.get("name", ""), "artist": item.get("artist", ""),
-            "album": item.get("album_name", ""), "cover": item.get("cover", ""),
-            "platform": item.get("platform", ""),
-            "want_quality": want, "dir": dir_,
-            "state": "queued", "got": 0, "total": 0, "speed": 0,
-            "error": None, "path": None, "filename": None,
-            "format": None, "bitrate": None, "quality_label": None,
-            "created": time.time(), "finished": None, "started": None,
-            "_samples": [],
-        }
         with self.lock:
+            for t in self.tasks.values():
+                if t["state"] in ("queued", "running") and \
+                        (t.get("platform"), str(t["item"].get("id")),
+                         str(t.get("want_quality") or "")) == key:
+                    return t["id"]
+            tid = uuid.uuid4().hex[:12]
+            task = {
+                "id": tid, "item": item,
+                "name": item.get("name", ""), "artist": item.get("artist", ""),
+                "album": item.get("album_name", ""), "cover": item.get("cover", ""),
+                "platform": item.get("platform", ""),
+                "want_quality": want, "dir": dir_,
+                "state": "queued", "got": 0, "total": 0, "speed": 0,
+                "error": None, "path": None, "filename": None,
+                "format": None, "bitrate": None, "quality_label": None,
+                "created": time.time(), "finished": None, "started": None,
+                "_samples": [],
+            }
             self.tasks[tid] = task
             self.order.append(tid)
         self.q.put(tid)
@@ -4808,6 +5282,12 @@ def _download_update(url, sha256):
                 h.update(chunk)
                 dt = time.time() - t0
                 UPDATE_DL.update(got=f.tell(), speed=int(f.tell() / dt) if dt > 0.5 else 0)
+        # 声明了总长却没给够：半截安装包比没有更危险（用户双击后报错、
+        # 甚至覆盖成坏文件）。没给 sha256 时这就是唯一一道完整性闸门。
+        total = int(UPDATE_DL.get("total") or 0)
+        got = int(UPDATE_DL.get("got") or 0)
+        if total and got < total:
+            raise RuntimeError("更新包下载不完整（%d/%d 字节）" % (got, total))
         if sha256:
             ok = h.hexdigest().lower() == str(sha256).strip().lower()
             UPDATE_DL["verified"] = ok
@@ -4845,6 +5325,68 @@ MIME = {
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
 }
+
+
+# --------------------------------------------------------------------------
+# 媒体流取流：直连优先 + 断点续传 + 断流留痕（2026-11-20）
+#
+# 音频字节不走主站（主站只给带签名的直链），真正送流的是酷我 CDN
+# （other-*.kuwo.cn / tencent-cos）。这条链路原来有个隐蔽的断点：urllib 默认
+# 跟随系统 HTTP(S)_PROXY，本机开着 Clash 时整条长音频流都在穿代理，节点切换、
+# 规则重载、测速都会把这种长连接直接 RST 掉。国内 CDN 不需要代理，所以默认直连。
+# --------------------------------------------------------------------------
+_MEDIA_DIRECT = (os.environ.get("ELYSIUM_MEDIA_PROXY") or "").lower() \
+    not in ("1", "on", "yes", "true")
+_STREAM_RETRY = max(0, int(os.environ.get("ELYSIUM_STREAM_RETRY") or 3))
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_SYS_OPENER = urllib.request.build_opener()      # 跟随环境变量里的本地代理
+
+_STREAM_LOCK = threading.Lock()
+_STREAM_STAT = {"counters": {"retry": 0, "giveup": 0, "open_fail": 0, "not206": 0},
+                "last": []}
+_STREAM_KEEP = 6
+
+
+def _stream_note(kind, via, url, sent=0, declared=0, err=None):
+    """断流留痕：谁断的（host）、走哪条路（direct/proxy）、断了多少字节。
+
+    设置页「网络自检」里直接能看到，下次卡住不用再靠猜是超时、RST 还是 403。
+    """
+    try:
+        host = urllib.parse.urlparse(url).netloc
+    except Exception:  # noqa: BLE001
+        host = "?"
+    rec = {"at": int(time.time() * 1000), "kind": kind, "via": via, "host": host,
+           "bytes": int(sent), "declared": int(declared),
+           "err": ("%s: %s" % (type(err).__name__, err))[:140] if err else ""}
+    with _STREAM_LOCK:
+        if kind in _STREAM_STAT["counters"]:
+            _STREAM_STAT["counters"][kind] += 1
+        _STREAM_STAT["last"].append(rec)
+        del _STREAM_STAT["last"][:-_STREAM_KEEP]
+
+
+def stream_diag():
+    """媒体流诊断快照：计数 + 最近几次断流/重试记录。"""
+    with _STREAM_LOCK:
+        return {"direct": _MEDIA_DIRECT, "retry_max": _STREAM_RETRY,
+                "counters": dict(_STREAM_STAT["counters"]),
+                "last": [dict(r) for r in _STREAM_STAT["last"]]}
+
+
+def _open_media(url, headers, timeout=45):
+    """取音频字节：直连优先，失败再退回系统代理。返回 (resp, 走了哪条路)。"""
+    chain = [("proxy", _SYS_OPENER)] if not _MEDIA_DIRECT \
+        else [("direct", _DIRECT_OPENER), ("proxy", _SYS_OPENER)]
+    last = None
+    for via, opener in chain:
+        try:
+            return opener.open(urllib.request.Request(url, headers=headers),
+                               timeout=timeout), via
+        except Exception as e:  # noqa: BLE001
+            last = e
+            _stream_note("open_fail", via, url, 0, 0, e)
+    raise last if last else RuntimeError("取流失败")
 
 
 def run_diag():
@@ -5108,15 +5650,26 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _proxy_stream(self, url, ext):
-        """纯转发：把客户端的 Range 原样带给上游，206 就回 206，支持随时拖动。"""
+        """纯转发：把客户端的 Range 原样带给上游，206 就回 206，支持随时拖动。
+
+        2026-11-20：原来的实现上游一断就静默 pass，而 HTTP/1.1 默认 keep-alive
+        不关连接 —— 浏览器 <audio> 会永远等后续字节，「听到一半卡死」就是这么来的。
+        现在三件事：① 断点续传（同一条直链带 Range 重开，最多 _STREAM_RETRY 次）；
+        ② 补不齐就强制关连接，让浏览器立刻报错，交给前端断流看门狗按进度重连；
+        ③ 每次断流把「谁断的/走了哪条路/断了多少」记进诊断。
+        """
         mime = AUDIO_MIME.get((ext or "bin").lower(), "application/octet-stream")
-        headers = {"User-Agent": UA, "Referer": UPSTREAM}
+        base = {"User-Agent": UA, "Referer": UPSTREAM}
         rng = self.headers.get("Range")
+        start = 0
+        m = re.match(r"bytes=(\d+)-", rng or "")
+        if m:
+            start = int(m.group(1))
+        headers = dict(base)
         if rng:
             headers["Range"] = rng
         try:
-            req = urllib.request.Request(url, headers=headers)
-            resp = urllib.request.urlopen(req, timeout=45)
+            resp, _via = _open_media(url, headers)
         except urllib.error.HTTPError as e:
             if e.code == 416:
                 self.send_response(416)
@@ -5138,18 +5691,71 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
-            while True:
+            declared = int(resp.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+
+        sent = 0
+        attempt = 0
+        truncated = False
+        while True:
+            up_err = None
+            try:
                 chunk = resp.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
-        finally:
+            except Exception as e:  # noqa: BLE001  读超时 / RST / 半包
+                chunk, up_err = None, e
+            if up_err is None and chunk == b"" and (not declared or sent >= declared):
+                break                                    # 上游干净收尾
+            if chunk:
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    break                                    # 客户端走了，不必续传
+                sent += len(chunk)
+                continue
+            # 走到这里＝上游断在半路（含 EOF 提前：http.client 带 amt 读只返回 b""，
+            # 不抛 IncompleteRead，只能靠 sent < declared 认出来）
+            if not declared or sent >= declared or attempt >= _STREAM_RETRY:
+                _stream_note("giveup", _via, url, sent, declared, up_err)
+                # declared==0（无 Content-Length 的分块响应）没法算差多少，
+                # 但这里能走到就说明上游半路没了 —— 同样要关连接，否则
+                # 浏览器还是干等后续字节，就是「听到一半卡死」那条老路。
+                truncated = True
+                break
+            attempt += 1
+            _stream_note("retry", _via, url, sent, declared, up_err)
             try:
                 resp.close()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
+            try:
+                resp, _via = _open_media(
+                    url, dict(base, **{"Range": "bytes=%d-" % (start + sent)}))
+            except Exception as e:  # noqa: BLE001
+                _stream_note("giveup", _via, url, sent, declared, e)
+                truncated = True
+                break
+            if getattr(resp, "status", 0) != 206:
+                # 有的 CDN 忽略 Range 直接给 200 整份，接着写会重复字节：放弃，
+                # 交给前端看门狗按当前进度重新解析一条新直链。
+                _stream_note("not206", _via, url, sent, declared, None)
+                truncated = True
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                break
+
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if truncated and (not declared or sent < declared):
+            # 终究没补齐：这条响应注定不完整。HTTP/1.1 默认 keep-alive，
+            # 不主动关连接浏览器会一直干等后续字节 —— 就是「听到一半卡死、
+            # 不报错也不结束」的现场。关掉连接让它立刻报网络错误，交给前端
+            # 看门狗按当前进度重连。
+            self.close_connection = True
 
     def _static(self, path):
         rel = (path.lstrip("/") or "index.html").split("?")[0].split("#")[0]
@@ -5165,6 +5771,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, MIME.get(ext, "application/octet-stream"))
 
     def do_GET(self):
+        # 与 do_POST 同口径的兜底：GET 分支抛异常时以前是断连接 + stderr 栈，
+        # Android 上 stderr 不可见，事后无法定位。统一转 {ok:false} 并落面包屑。
+        try:
+            self._do_GET()
+        except Exception as e:  # noqa: BLE001
+            crash_log("GET " + self.path + " -> " + repr(e))
+            try:
+                self._send(200, {"ok": False, "error": str(e)})
+            except Exception:  # noqa: BLE001
+                self.close_connection = True
+
+    def _do_GET(self):
         if not self._local_request():
             self._send(403, {"error": "forbidden"})
             return
@@ -5250,7 +5868,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/diag":
             # 网络自检（设置抽屉按钮）：逐跳计时/捕获，真机上当场指认断点
-            self._send(200, {"ok": True, "data": run_diag()})
+            data = run_diag()
+            data["stream"] = stream_diag()      # 媒体流断流/续传留痕
+            self._send(200, {"ok": True, "data": data})
             return
         if path == "/api/diag/tone":
             # 自检测试音：本地生成 WAV，不经网络与缓存
@@ -5272,10 +5892,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "缺少参数"})
                     return
                 try:
-                    url = resolve_play_url(qs.get("platform", ["kuwo"])[0], sid,
-                                           qs.get("fmt", ["mp3"])[0], qs.get("br", ["320"])[0],
-                                           (qs.get("time") or [None])[0], (qs.get("sign") or [None])[0],
-                                           (qs.get("name") or [None])[0])
+                    try:
+                        dur = float((qs.get("dur") or [0])[0] or 0)
+                    except ValueError:
+                        dur = 0
+                    url, au = resolve_clean_url(
+                        qs.get("platform", ["kuwo"])[0], sid,
+                        qs.get("fmt", ["mp3"])[0], qs.get("br", ["320"])[0],
+                        (qs.get("time") or [None])[0], (qs.get("sign") or [None])[0],
+                        (qs.get("name") or [None])[0], dur)
+                    # 换档后实际容器可能变（脏 mp3 → 干净 aac/真 flac），按实测给
+                    ext = au.get("container") or ext
                 except Exception as e:  # noqa: BLE001
                     self._send(502, {"error": f"解析失败: {e}"})
                     return
@@ -5383,11 +6010,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlparse(self.path).path
         try:
+            # JSON 端点统一 8MB 上限。/api/works/upload 是 raw WAV，自带
+            # WORK_MAX_BYTES 校验，不在这里拦。没有这道闸时任何本机脚本都能
+            # 用一个超大 body 让服务线程把整段读进内存（verify_edge 早就记了
+            # 一条「2MB body 被接受（无大小上限）」的 WARN）。
+            if path != "/api/works/upload":
+                try:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    clen = 0
+                if clen > 8 * 1024 * 1024:
+                    self._drain_body(clen)
+                    self._send(413, {"ok": False, "error": "请求体过大"})
+                    return
             if path == "/api/rpc":
                 body = self._json_body()
+                if not body:
+                    # _json_body 对「解析失败 / 非对象」一律返回 {}：有请求体
+                    # 却空手而回 = body 根本不是合法 JSON。报「未知方法 None」
+                    # 会把人引去查方法表，这里把两种情况说清楚。
+                    try:
+                        clen = int(self.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        clen = 0
+                    if clen > 0:
+                        self._send(400, {"error": "请求体不是合法 JSON，无法识别要调用的方法"})
+                        return
                 fn = body.get("fn")
                 if fn not in RPC_TABLE:
-                    self._send(400, {"error": f"未知方法 {fn}"})
+                    self._send(400, {"error": "缺少 fn 字段" if "fn" not in body
+                                     else f"未知方法 {fn}"})
                     return
                 self._send(200, {"ok": True, "data": RPC_TABLE[fn](body.get("params") or {})})
                 return
@@ -5670,6 +6322,7 @@ class Handler(BaseHTTPRequestHandler):
 
             self._send(404, {"error": "not found"})
         except Exception as e:  # noqa: BLE001
+            crash_log("POST " + path + " -> " + repr(e))
             self._send(200, {"ok": False, "error": str(e)})
 
 
@@ -6226,9 +6879,34 @@ if __name__ == "__main__":
 # 本进程已启动的 Android 服务端口；系统复用缓存进程再次走 onCreate 时，
 # 靠它识别「端口上就是自己之前起的服务」，直接复用而不是再起一个。
 _ANDROID_SERVER_PORT = None
+# Java 侧传进来的 crash-log.txt 所在目录；空 = 桌面，报错走控制台不落盘。
+_CRASH_LOG_DIR = None
 
 
-def serve_android(port=18810):
+def crash_log(line):
+    """服务端报错面包屑：追加进 Java 侧的 crash-log.txt（自检面板可读，与桥
+    面包屑、JS 报错共用同一套轮转 + 按龄过期生命周期）。超 1MB 与 Java 同口径
+    滚 .1 —— 服务端错误风暴时 Java 侧 512 行计数轮转不会触发，这里兜住。
+    写失败一律静默：诊断层绝不能反过来把服务搞挂。"""
+    if not _CRASH_LOG_DIR:
+        return
+    try:
+        p = os.path.join(_CRASH_LOG_DIR, "crash-log.txt")
+        # 文件首写前不存在，getsize 会抛 —— 只有确实存在且超限时才轮转。
+        if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
+            prev = os.path.join(_CRASH_LOG_DIR, "crash-log.1.txt")
+            try:
+                os.remove(prev)
+            except OSError:
+                pass
+            os.replace(p, prev)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%m-%d %H:%M:%S ") + str(line) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def serve_android(port=18810, log_dir=None):
     """Chaquopy 入口：Java 侧在后台线程调用，返回实际服务端口供 WebView 加载。
 
     桌面 main() 的防双开（端口被占 → SystemExit(2)）搬到 Android 就是闪退：
@@ -6236,8 +6914,11 @@ def serve_android(port=18810):
     （beta11 真机 22:34 实测：旧进程 hub.stop 还没做完，新进程 29ms 后就
     以 PyException 收场）。所以这里不走 main()：等旧实例退场 → 进程内
     复用 → 临时端口兜底，任何路径都把端口交回 Java，绝不抛 SystemExit。
+    log_dir：crash-log.txt 所在目录（getExternalFilesDir），传了才启用
+    服务端报错落盘（见 crash_log）。
     """
-    global _ANDROID_SERVER_PORT
+    global _ANDROID_SERVER_PORT, _CRASH_LOG_DIR
+    _CRASH_LOG_DIR = log_dir or None
     os.environ["FLACMUSIC_PORT"] = str(port)
     sys.argv = ["main.py", "--serve"]
     if _ANDROID_SERVER_PORT is not None:
