@@ -1,25 +1,25 @@
 {
-  "version": "2.4.1",
-  "notes": "暗色统一 & 默认浅色：所有窗口级表面统一 #08080b、标题栏实心，任何壁纸/系统模式下全是一整块黑；桌面端默认关闭 DWM Acrylic 半透（ELYSIUM_WINDOW_MATERIAL=on 可显式打开，仅浅色半透）；默认主题改为浅色（不依赖系统模式，已存主题偏好不受影响）。",
+  "version": "2.4.2",
+  "notes": "β 转正正式版：音频拼接检测（逐帧扫 MP3 采样率识别试听片段+语音广告，自动换干净档）、缓存淘汰原子化与主库索引同步、断流不留半截缓存、上游搜索加固（原曲归并/零宽字符清洗/分页 total 修正/Unicode 反转义）、播放页音质选档改连续质量分；Android 加固崩溃日志与 FileProvider 更新安装。",
   "page": "https://github.com/elysiayunchen/elysium-player/releases/latest",
   "assets": [
     {
       "name": "Windows 便携版（解压即用）",
       "url": "https://github.com/elysiayunchen/elysium-player/releases/latest/download/Elysium.exe",
       "mirrors": [],
-      "sha256": "ef656d3346ad10e4aea5d5ce3c8d13fe00e3b9876f39b00fdf93c13d3ce809bd"
+      "sha256": "35c8bf4b37bb61d8a0f4a66610d83e20533ad7f875a31bb971a9c0aba89b18ad"
     },
     {
       "name": "Windows 安装版（推荐，用户级安装无需管理员权限）",
       "url": "https://github.com/elysiayunchen/elysium-player/releases/latest/download/Elysium-setup.exe",
       "mirrors": [],
-      "sha256": "3840c09c9f0bd09b881b39aa4b28b4841f977bd3d8a22b27fbce610f24f8885d"
+      "sha256": "d884a1670cd56108e675b45eaf7610d225bf31314eb83f6db18894547c5e3af4"
     },
     {
       "name": "Android APK（arm64 / armv7）",
       "url": "https://github.com/elysiayunchen/elysium-player/releases/latest/download/Elysium.apk",
       "mirrors": [],
-      "sha256": "58609862e4a755b4d5362fff8cb134c5bbe91227c4f2284054caedf5f0bf5e34"
+      "sha256": "f882fd7c9c503f01d8dca8b79faac03cc1d6197ca48b312189b0e16b88493742"
     }
   ],
   "_note": "每次发版时，release commit 之后单独提交此文件：version / notes / 三资产 sha256 一律以上两个 CDN 为准，可按需追加 mirrors（例如 OSS、ghproxy 前缀）。update.json 只对浏览器端影响，桌面端（main.py update_tracker）也按此校验。"
